@@ -3,7 +3,7 @@ name: Workflow routing contract
 on:
   push:
     branches:
-      - main
+      - sd-card-append-fat
     paths:
       - '.github/workflows/**'
       - 'tests/workflow-routing.sh'

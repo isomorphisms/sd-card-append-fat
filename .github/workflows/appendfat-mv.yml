@@ -3,7 +3,7 @@ name: appendfat_mv safety tests
 on:
   push:
     branches:
-      - main
+      - sd-card-append-fat
     paths:
       - 'tools/appendfat_mv.c'
       - 'tests/appendfat-mv.sh'

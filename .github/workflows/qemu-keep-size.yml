@@ -3,7 +3,7 @@ name: QEMU appendfat keep-size reservation
 on:
   push:
     branches:
-      - main
+      - sd-card-append-fat
     paths:
       - 'fs/appendfat/**'
       - 'scripts/install-appendfat-into-linux.sh'

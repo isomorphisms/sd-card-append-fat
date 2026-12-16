@@ -3,7 +3,7 @@ name: QEMU appendfat FAT matrix
 on:
   push:
     branches:
-      - main
+      - sd-card-append-fat
     paths:
       - 'fs/appendfat/**'
       - 'scripts/install-appendfat-into-linux.sh'

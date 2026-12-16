@@ -3,7 +3,7 @@ name: QEMU appendfat automatic reserve-ahead
 on:
   push:
     branches:
-      - main
+      - sd-card-append-fat
     paths:
       - 'fs/appendfat/**'
       - 'scripts/install-appendfat-into-linux.sh'
