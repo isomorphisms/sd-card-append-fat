@@ -79,6 +79,14 @@ The append path:
 The logical pointer is not advanced until all input has been read and the arena
 data has been synced.
 
+A failed directory sync after rename leaves the new end visible with
+durability unconfirmed. On that open handle the library blocks reads and
+appends with EIO, keeps the pending cursor through discard and requires a
+commit retry to repeat all three syncs. A failure before rename during that
+retry leaves the same restriction in place. Closing and reopening reads
+whatever is visible without claiming a sync succeeded. A failure before
+the first rename still permits discard to the last confirmed end.
+
 For a regular source file whose size exceeds the remaining capacity, the command
 rejects it before writing data.
 

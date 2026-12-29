@@ -223,7 +223,8 @@ static char *temporary_pointer_path(const char *used_path, unsigned attempt)
     return path;
 }
 
-static int write_used_atomic(const char *used_path, uint64_t used)
+static int write_used_atomic(const char *used_path, uint64_t used,
+                             int *publication_pending)
 {
     char content[POINTER_BYTES];
     int content_length;
@@ -285,8 +286,11 @@ static int write_used_atomic(const char *used_path, uint64_t used)
     free(temporary);
     temporary = NULL;
 
+    /* Rename is already visible. A later failure cannot unpublish it. */
+    *publication_pending = 1;
     if (sync_parent(used_path) != 0)
         return -1;
+    *publication_pending = 0;
     result = 0;
 
 done:
@@ -503,6 +507,10 @@ int appendfat_arena_append(appendfat_arena *arena,
         errno = EINVAL;
         return -1;
     }
+    if (arena->publication_pending) {
+        errno = EIO;
+        return -1;
+    }
     if (arena->cursor > arena->capacity ||
         (uint64_t)length > arena->capacity - arena->cursor) {
         errno = ENOSPC;
@@ -522,11 +530,12 @@ int appendfat_arena_commit(appendfat_arena *arena)
         errno = EINVAL;
         return -1;
     }
-    if (arena->cursor == arena->committed)
+    if (!arena->publication_pending && arena->cursor == arena->committed)
         return 0;
     if (sync_fd(arena->arena_fd) != 0)
         return -1;
-    if (write_used_atomic(arena->used_path, arena->cursor) != 0)
+    if (write_used_atomic(arena->used_path, arena->cursor,
+                          &arena->publication_pending) != 0)
         return -1;
     arena->committed = arena->cursor;
     return 0;
@@ -534,7 +543,7 @@ int appendfat_arena_commit(appendfat_arena *arena)
 
 void appendfat_arena_discard_uncommitted(appendfat_arena *arena)
 {
-    if (arena != NULL)
+    if (arena != NULL && !arena->publication_pending)
         arena->cursor = arena->committed;
 }
 
@@ -547,6 +556,10 @@ int appendfat_arena_read(const appendfat_arena *arena, uint64_t offset,
     if (arena == NULL || arena->arena_fd < 0 || length_out == NULL ||
         (capacity != 0 && bytes == NULL) || offset > arena->committed) {
         errno = EINVAL;
+        return -1;
+    }
+    if (arena->publication_pending) {
+        errno = EIO;
         return -1;
     }
     available = arena->committed - offset;

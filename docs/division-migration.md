@@ -1,7 +1,9 @@
 # Userspace division producer
 
-Six owned userspace/test divisions now use literal `÷`: arena growth, the
-mover fault-injection delay, and the four keep-size characterization divisions.
+Nineteen owned userspace/test divisions use literal `÷` across arena growth,
+the mover fault-injection delay and all seventeen divisions in the expanded
+keep-size helper. Both reserve-ahead producers use the same static link
+contract as the keep-size and FAT matrix jobs.
 ICK c61e448251744a2f40ad743ebef1a027bdcd2f9d retains their existing unsigned
 and signed arithmetic semantics.
 

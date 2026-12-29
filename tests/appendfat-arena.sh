@@ -17,7 +17,7 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
     -I"$root/lib" \
     "$root/lib/appendfat_arena.c" \
     "$root/tests/appendfat-arena-library.c" \
-    -o "$work/appendfat_arena_library"
+    -Wl,--wrap=fsync -o "$work/appendfat_arena_library"
 
 "$work/appendfat_arena_library" "$work/library.arena"
 

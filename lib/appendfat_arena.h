@@ -17,6 +17,7 @@ typedef struct appendfat_arena {
     char *arena_path;
     char *used_path;
     char *lock_path;
+    int publication_pending;
 } appendfat_arena;
 
 int appendfat_arena_create(const char *path, uint64_t capacity);
@@ -24,6 +25,9 @@ int appendfat_arena_open(appendfat_arena *arena, const char *path, int exclusive
 void appendfat_arena_close(appendfat_arena *arena);
 
 int appendfat_arena_append(appendfat_arena *arena, const void *bytes, size_t length);
+/* After a post-rename failure, reads and appends fail with EIO and discard
+ * does nothing. The last confirmed length is not a view of the new sidecar.
+ * Retry commit to publish the same cursor or close and reopen to observe it. */
 int appendfat_arena_commit(appendfat_arena *arena);
 void appendfat_arena_discard_uncommitted(appendfat_arena *arena);
 
