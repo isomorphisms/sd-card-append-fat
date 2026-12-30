@@ -3,22 +3,35 @@
 #include <assert.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
+enum { DATA = 1, POINTER, DIRECTORY };
 static int fail_sync;
+static int exit_at_fault;
+static int data_fd = -1;
 static int sync_count;
 int __real_fsync(int fd);
 
 int __wrap_fsync(int fd)
 {
-    if (++sync_count == fail_sync) {
+    if (data_fd < 0)
+        return __real_fsync(fd);
+    ++sync_count;
+    assert(sync_count <= DIRECTORY);
+    assert((fd == data_fd) == (sync_count == DATA));
+    {
         struct stat info;
         assert(fstat(fd, &info) == 0);
-        assert(!!S_ISDIR(info.st_mode) == (fail_sync == 3));
+        assert(sync_count == DIRECTORY ? S_ISDIR(info.st_mode) : S_ISREG(info.st_mode));
+    }
+    if (sync_count == fail_sync) {
+        if (exit_at_fault)
+            _exit(100 + sync_count);
         errno = EIO;
         return -1;
     }
@@ -33,47 +46,104 @@ static void expect_prefix(appendfat_arena *arena, const char *expected)
     assert(n == strlen(expected) && memcmp(data, expected, n) == 0);
 }
 
-static void check_publication(const char *path)
+/* The visible length after rename may exceed the last confirmed end.
+ * Read the actual sidecar without releasing the writer's lock. */
+static void expect_visible(const appendfat_arena *arena, char digit)
 {
-    appendfat_arena arena;
+    char content[3];
+    int fd = open(arena->used_path, O_RDONLY);
+    assert(fd >= 0 && read(fd, content, sizeof(content)) == 2);
+    assert(content[0] == digit && content[1] == '\n');
+    assert(close(fd) == 0);
+}
+
+static void fail_commit(appendfat_arena *arena, int stage, int retry)
+{
+    int pending = retry || stage == DIRECTORY;
     char data[8];
     size_t n;
-    int stage;
 
-    assert(appendfat_arena_open(&arena, path, 1) == 0);
-    for (stage = 1; stage <= 3; ++stage) {
-        assert(appendfat_arena_append(&arena, "B", 1) == 0);
-        sync_count = 0;
-        fail_sync = stage;
-        assert(appendfat_arena_commit(&arena) == -1);
-        assert(sync_count == stage);
-        appendfat_arena_discard_uncommitted(&arena);
-        if (stage <= 2) {
-            expect_prefix(&arena, "beta");
-            assert(appendfat_arena_cursor(&arena) == 4);
-            continue;
-        }
-        assert(appendfat_arena_cursor(&arena) == 5);
-        assert(appendfat_arena_read(&arena, 0, data, sizeof(data), &n) == -1);
-        assert(errno == EIO);
-        assert(appendfat_arena_append(&arena, "C", 1) == -1 && errno == EIO);
-        /* Failing earlier in a retry must not forget the first rename. */
-        sync_count = 0;
-        fail_sync = 1;
-        assert(appendfat_arena_commit(&arena) == -1);
-        appendfat_arena_discard_uncommitted(&arena);
-        assert(appendfat_arena_append(&arena, "C", 1) == -1 && errno == EIO);
+    sync_count = 0;
+    fail_sync = stage;
+    assert(appendfat_arena_commit(arena) == -1 && errno == EIO);
+    assert(sync_count == stage);
+    assert(appendfat_arena_committed(arena) == 1);
+    assert(appendfat_arena_cursor(arena) == 2);
+    expect_visible(arena, pending ? '2' : '1');
+    fprintf(stderr, "EIO sync=%d retry=%d confirmed=1 cursor=2 visible=%d\n",
+            stage, retry, pending ? 2 : 1);
+    appendfat_arena_discard_uncommitted(arena);
+    assert(appendfat_arena_committed(arena) == 1);
+    expect_visible(arena, pending ? '2' : '1');
+    if (pending) {
+        assert(appendfat_arena_cursor(arena) == 2);
+        assert(appendfat_arena_read(arena, 0, data, sizeof(data), &n) == -1 && errno == EIO);
+        assert(appendfat_arena_append(arena, "C", 1) == -1 && errno == EIO);
+    } else {
+        assert(appendfat_arena_cursor(arena) == 1);
+        expect_prefix(arena, "A");
     }
+}
+
+static void publish(const char *path, int stage, int retry, int stop)
+{
+    appendfat_arena arena;
+    int pending = retry || stage == DIRECTORY;
+    const char *expected = pending ? "AB" : "A";
+
+    assert(appendfat_arena_create(path, 64) == 0);
+    assert(appendfat_arena_open(&arena, path, 1) == 0);
+    data_fd = arena.arena_fd;
+    assert(appendfat_arena_append(&arena, "A", 1) == 0);
+    assert(appendfat_arena_commit(&arena) == 0 && sync_count == 3);
+    assert(appendfat_arena_append(&arena, "B", 1) == 0);
+    expect_visible(&arena, '1');
+    if (retry)
+        fail_commit(&arena, DIRECTORY, 0);
+    exit_at_fault = stop;
+    fail_commit(&arena, stage, retry);
     sync_count = 0;
     fail_sync = 0;
-    assert(appendfat_arena_commit(&arena) == 0 && sync_count == 3);
-    expect_prefix(&arena, "betaB");
+    assert(appendfat_arena_commit(&arena) == 0);
+    assert(sync_count == (pending ? 3 : 0));
+    assert(appendfat_arena_committed(&arena) == strlen(expected));
+    expect_visible(&arena, pending ? '2' : '1');
+    expect_prefix(&arena, expected);
+    fprintf(stderr, "recovery syncs=%d confirmed=%zu visible=%zu retained=%s\n",
+            sync_count, strlen(expected), strlen(expected), expected);
+    sync_count = 0;
+    assert(appendfat_arena_commit(&arena) == 0 && sync_count == 0);
     assert(appendfat_arena_append(&arena, "C", 1) == 0);
-    expect_prefix(&arena, "betaB");
+    expect_prefix(&arena, expected);
     appendfat_arena_close(&arena);
-    assert(appendfat_arena_open(&arena, path, 0) == 0);
-    expect_prefix(&arena, "betaB");
-    appendfat_arena_close(&arena);
+}
+
+/* A second writer run exits inside fsync, without library cleanup. The
+ * parent owns no writer descriptors and reopens only after the writer exits.
+ * This tests process restart and visibility, not power-loss durability. */
+static void check_publication(const char *base, int stage, int retry, int stop)
+{
+    char path[4096];
+    appendfat_arena reader;
+    int status;
+    pid_t child;
+    const char *expected = retry || stage == DIRECTORY ? "AB" : "A";
+    int n = snprintf(path, sizeof(path), "%s.%d.%d.%d", base, stage, retry, stop);
+    assert(n > 0 && (size_t)n < sizeof(path));
+    child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        publish(path, stage, retry, stop);
+        _exit(0);
+    }
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == (stop ? 100 + stage : 0));
+    assert(appendfat_arena_open(&reader, path, 0) == 0);
+    expect_prefix(&reader, expected);
+    appendfat_arena_close(&reader);
+    printf("sync=%d prior_directory_error=%d writer_exit=%d reopened=%s\n",
+           stage, retry, stop, expected);
+    fflush(stdout);
 }
 
 int main(int argc, char **argv)
@@ -107,7 +177,10 @@ int main(int argc, char **argv)
     assert(memcmp(bytes, "beta", 4) == 0);
     appendfat_arena_close(&arena);
 
-    check_publication(argv[1]);
+    for (int retry = 0; retry <= 1; ++retry)
+        for (int stage = DATA; stage <= DIRECTORY; ++stage)
+            for (int stop = 0; stop <= 1; ++stop)
+                check_publication(argv[1], stage, retry, stop);
 
     /* Consumers with their own journal can use only reserve-ahead. */
     fd = open(argv[1], O_RDWR);
