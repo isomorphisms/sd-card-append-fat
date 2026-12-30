@@ -34,7 +34,9 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # ICK c61e448 probes GNU as when building the cross compiler. Ubuntu
+    # 26.04's binutils advertises AEABI directives that NDK r27c rejects.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
