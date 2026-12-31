@@ -11,7 +11,7 @@ linux_tree=$1
 
 . "$repo/tests/qemu-common.sh"
 
-appendfat_require_commands awk busybox cc cpio fsck.fat mkfs.fat mshowfat qemu-system-x86_64 timeout truncate
+appendfat_require_commands awk busybox "${ICK:?Set ICK to the qualified native compiler}" cpio fsck.fat mkfs.fat mshowfat qemu-system-x86_64 timeout truncate
 export APPENDFAT_RESERVATION_METRICS=1
 appendfat_prepare_linux "$repo" "$linux_tree" builtin
 
@@ -62,9 +62,9 @@ truncate -s 16M "$near_full_image"
 mkfs.fat -F 32 -s 1 -n AFAHEAD "$normal_image"
 mkfs.fat -F 16 -s 1 -n AFFULL "$near_full_image"
 
-cc -O2 -static -Wall -Wextra -Werror \
+"${ICK:?Set ICK to the qualified native compiler}" ${ICK_FLAGS:--fno-link-libatomic} -O2 -static -Wall -Wextra -Werror \
     "$repo/tests/fallocate-keep-size.c" \
-    -o "$helper"
+    -o "$helper" -Wl,--start-group -lc -lgcc_eh -Wl,--end-group
 
 mkdir -p "$root/bin" "$root/proc" "$root/sys" "$root/dev" "$root/mnt"
 cp "$(command -v busybox)" "$root/bin/busybox"

@@ -5,6 +5,10 @@ on:
     branches:
       - main
     paths:
+      - '.github/actions/ick-host/action.yml'
+      - 'ci/Makefile'
+      - 'ci/build-toolchain.tsv'
+      - 'docs/division-migration.md'
       - 'fs/appendfat/**'
       - 'scripts/install-appendfat-into-linux.sh'
       - 'tests/qemu-common.sh'
@@ -13,6 +17,10 @@ on:
       - '.github/workflows/qemu-fat-matrix.yml'
   pull_request:
     paths:
+      - '.github/actions/ick-host/action.yml'
+      - 'ci/Makefile'
+      - 'ci/build-toolchain.tsv'
+      - 'docs/division-migration.md'
       - 'fs/appendfat/**'
       - 'scripts/install-appendfat-into-linux.sh'
       - 'tests/qemu-common.sh'
@@ -26,12 +34,15 @@ concurrency:
 
 jobs:
   fat-matrix:
-    runs-on: ubuntu-latest
+    # Keep the last booting Linux and QEMU test environment explicit.
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out appendfat repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - id: ick
+        uses: ./.github/actions/ick-host
 
       - name: Check out pinned Linux source
         uses: actions/checkout@v4
@@ -47,4 +58,6 @@ jobs:
           sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev qemu-system-x86 busybox-static dosfstools cpio
 
       - name: Run FAT12/FAT16/FAT32 and mount-option matrix
+        env:
+          ICK: ${{ steps.ick.outputs.compiler }}
         run: sh tests/qemu-fat-matrix.sh linux

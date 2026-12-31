@@ -13,7 +13,7 @@ ahead_linux=$2
 . "$repo/tests/qemu-common.sh"
 
 sh "$repo/tests/qemu-reserve-ahead-measurement-parser.sh"
-appendfat_require_commands awk busybox cc cpio cp fsck.fat mkfs.fat mtype mshowfat \
+appendfat_require_commands awk busybox "${ICK:?Set ICK to the qualified native compiler}" cpio cp fsck.fat mkfs.fat mtype mshowfat \
     qemu-system-x86_64 sha256sum timeout truncate
 
 (
@@ -48,9 +48,9 @@ truncate -s 64M "$template"
 mkfs.fat -F 32 -n AFMEASURE "$template"
 template_sha=$(sha256sum "$template" | awk '{ print $1 }')
 
-cc -O2 -static -Wall -Wextra -Werror \
+"${ICK:?Set ICK to the qualified native compiler}" ${ICK_FLAGS:--fno-link-libatomic} -O2 -static -Wall -Wextra -Werror \
     "$repo/tests/fallocate-keep-size.c" \
-    -o "$helper"
+    -o "$helper" -Wl,--start-group -lc -lgcc_eh -Wl,--end-group
 
 mkdir -p "$root/bin" "$root/proc" "$root/sys" "$root/dev" "$root/mnt"
 cp "$(command -v busybox)" "$root/bin/busybox"
