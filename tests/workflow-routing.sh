@@ -2,6 +2,7 @@
 set -eu
 
 repo=$(git rev-parse --show-toplevel)
+default_branch=${DEFAULT_BRANCH:-sd-card-append-fat}
 
 fail()
 {
@@ -47,13 +48,27 @@ qemu_workflows='
 .github/workflows/qemu-power-cut.yml
 '
 
+# Each of these path-limited workflows must run after a merge. Check the
+# push list itself so a match in pull_request or a comment cannot mask it.
+for relative in $workflows .github/workflows/arena-c67-apk.yml
+do
+    file="$repo/$relative"
+    awk -v branch="$default_branch" '
+        /^  push:$/ { push = 1; next }
+        /^  [^ ]/ { push = 0 }
+        push && /^    branches:$/ {
+            if (getline != 1 || $0 != "      - " branch) exit 1
+            if (getline != 1 || $0 != "    paths:") exit 1
+            found++
+        }
+        END { if (found != 1) exit 1 }
+    ' "$file" || fail "$relative must restrict pushes to $default_branch with a path filter"
+    require '  pull_request:' "$file"
+done
+
 for relative in $workflows
 do
     file="$repo/$relative"
-    require '  push:' "$file"
-    require '    branches:' "$file"
-    require '      - main' "$file"
-    require '  pull_request:' "$file"
     require 'concurrency:' "$file"
     require 'group: ${{ github.repository }}-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}' "$file"
     require 'cancel-in-progress: true' "$file"

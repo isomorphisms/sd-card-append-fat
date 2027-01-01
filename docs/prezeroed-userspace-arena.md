@@ -18,20 +18,19 @@ cache.arena.lock  stable advisory-lock inode
 
 ## Build
 
-A normal Linux host build is:
+A Linux host build requires `ICK` pointing at the qualified native compiler:
 
 ```sh
-cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
-    tools/appendfat_arena.c -o appendfat_arena
+"$ICK" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+    -Ilib lib/appendfat_arena.c tools/appendfat_arena.c -o appendfat_arena
 ```
 
-On the 32-bit Android/Termux ARMv7 target:
-
-```sh
-clang -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
-    -mthumb -march=armv7-a -fPIE -pie \
-    tools/appendfat_arena.c -o appendfat_arena
-```
+For the Android/Termux ARMv7 consumer, build off-device through the
+`arena-cli` target in `android/Makefile`, supplying `ABI=armeabi-v7a`,
+`NDK`, `ICK_STAGE` and `AICI_ROOT`. The target produces
+`build/android-armeabi-v7a/appendfat_arena`. The default API floor is 26.
+The exact compiler and source-stage requirements are in
+[division-migration.md](division-migration.md).
 
 The source uses `_FILE_OFFSET_BITS=64`.
 
@@ -79,6 +78,14 @@ The append path:
 
 The logical pointer is not advanced until all input has been read and the arena
 data has been synced.
+
+A failed directory sync after rename leaves the new end visible with
+durability unconfirmed. On that open handle the library blocks reads and
+appends with EIO, keeps the pending cursor through discard and requires a
+commit retry to repeat all three syncs. A failure before rename during that
+retry leaves the same restriction in place. Closing and reopening reads
+whatever is visible without claiming a sync succeeded. A failure before
+the first rename still permits discard to the last confirmed end.
 
 For a regular source file whose size exceeds the remaining capacity, the command
 rejects it before writing data.
