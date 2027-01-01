@@ -1,5 +1,9 @@
 module AppendFatTypes
 
+import Data.Nat
+
+%default total
+
 -- Semantic type sketch for Append FAT.
 --
 -- This is deliberately above syscalls, VFS objects, struct buffer_head, and
@@ -12,7 +16,7 @@ module AppendFatTypes
 --
 -- In particular:
 --
---   committed <= durable <= written <= allocated capacity
+--   committed ≤ durable ≤ written ≤ allocated capacity
 --
 -- A failed append is therefore allowed to dirty bytes beyond committed EOF
 -- without advancing committed length.
@@ -22,67 +26,76 @@ module AppendFatTypes
 -- clusters beyond committed EOF; it does not require a new FAT entry kind or
 -- a new on-disk format.
 --
--- The checked proof constructors below stand in for runtime validation at the
--- raw-storage boundary.  A production Idriç library should hide those
--- constructors and expose only checked constructors/operations.
+-- Number arithmetic is unbounded in this model. A storage adapter must
+-- separately validate representability in the FAT fields it will write.
 
+public export
 data ByteCount = Bytes Number
 
+public export
 data ClusterCount = Clusters Number
 
-data RawClusterNumber = RawClusterNumber Number
+public export
+data RawClusterNumber = ClusterNumber Number
 
+public export
+byte_count : ByteCount → Number
+byte_count (Bytes size) = size
+
+public export
 add_bytes : ByteCount → ByteCount → ByteCount
 add_bytes (Bytes left) (Bytes right) = Bytes (left + right)
 
-times_bytes : ByteCount → Number → ByteCount
-times_bytes (Bytes size) count = Bytes (size * count)
-
+public export
 next_cluster_count : ClusterCount → ClusterCount
-next_cluster_count (Clusters count) = Clusters (count + 1)
+next_cluster_count (Clusters amount) = Clusters (S amount)
 
+public export
+AtMost : ByteCount → ByteCount → Type
+AtMost smaller larger = LTE (byte_count smaller) (byte_count larger)
 
--- --------------------------------------------------------------------------
--- Checked arithmetic relationships
--- --------------------------------------------------------------------------
+append_extends : (base, extra : ByteCount) → AtMost base (add_bytes base extra)
+append_extends (Bytes start) (Bytes amount) = lteAddRight start
 
-data AtMost : ByteCount → ByteCount → Type where
-  CheckedAtMost : AtMost smaller larger
+-- The mount supplies a fresh identity and validates the geometry. The size
+-- and number of data clusters alone cannot distinguish two different cards.
 
-transitive_at_most : AtMost a b → AtMost b c → AtMost a c
-transitive_at_most CheckedAtMost CheckedAtMost = CheckedAtMost
+public export
+data MountIdentity = Mount Number
 
-append_extends : (base : ByteCount) → (extra : ByteCount) →
-                 AtMost base (add_bytes base extra)
-append_extends _ _ = CheckedAtMost
+public export
+data Volume : Type where
+  FatVolume : MountIdentity → (bytes_per_cluster : ByteCount) →
+              (0 positive : AtMost (Bytes 1) bytes_per_cluster) →
+              ClusterCount → Volume
 
-
--- --------------------------------------------------------------------------
--- Volume identity and valid data clusters
--- --------------------------------------------------------------------------
-
-data Volume
-  = FatVolume ByteCount ClusterCount
-
-cluster_size : Volume → ByteCount
-cluster_size (FatVolume bytes_per_cluster _) = bytes_per_cluster
-
+public export
 capacity_for : Volume → ClusterCount → ByteCount
-capacity_for volume (Clusters count) =
-  times_bytes (cluster_size volume) count
+capacity_for (FatVolume _ (Bytes size) _ _) (Clusters amount) =
+  Bytes (amount × size)
 
+public export
 data FileIdentity : Volume → Type where
   FileToken : Number → FileIdentity volume
 
-data InDataClusterRange : (volume : Volume) → RawClusterNumber → Type where
-  RangeChecked : InDataClusterRange volume raw
-
+-- An offset of zero is the first data cluster. FAT indices 0 and 1
+-- are reserved. A mount with n data clusters has indices 2 through n+1.
+export
 data DataCluster : Volume → Type where
   CheckedDataCluster :
-    (raw : RawClusterNumber) →
-    (0 in_range : InDataClusterRange volume raw) →
-    DataCluster volume
+    (offset : Number) →
+    (0 in_range : LT offset data_clusters) →
+    DataCluster (FatVolume identity size positive (Clusters data_clusters))
 
+export
+check_cluster : (volume : Volume) → RawClusterNumber → Maybe (DataCluster volume)
+check_cluster _ (ClusterNumber 0) = Nothing
+check_cluster _ (ClusterNumber 1) = Nothing
+check_cluster (FatVolume identity size positive (Clusters data_clusters))
+              (ClusterNumber (S (S offset))) =
+  case isLT offset data_clusters of
+    Yes in_range ⇒ Just (CheckedDataCluster offset in_range)
+    No _ ⇒ Nothing
 
 -- --------------------------------------------------------------------------
 -- FAT entry use
@@ -93,12 +106,16 @@ data DataCluster : Volume → Type where
 -- It is NOT Append FAT reserved capacity.  Append FAT reserved capacity uses
 -- OwnedBy clusters already linked to a file but lying beyond committed EOF.
 
+public export
 data ClusterRole : Volume → Type where
   FreeCluster : ClusterRole volume
   BadCluster : ClusterRole volume
   FatReservedCluster : ClusterRole volume
   OwnedBy : FileIdentity volume → ClusterRole volume
 
+-- Only the trusted mount inventory can introduce tokens. A checked
+-- cluster number is insufficient to construct a token through this API.
+export
 data ClusterToken :
   (volume : Volume) →
   ClusterRole volume →
@@ -106,7 +123,7 @@ data ClusterToken :
     TokenAt : DataCluster volume → ClusterToken volume role
 
 claim_cluster :
-  (owner : FileIdentity volume) →
+  (0 owner : FileIdentity volume) →
   (1 free : ClusterToken volume FreeCluster) →
   ClusterToken volume (OwnedBy owner)
 claim_cluster _ (TokenAt cluster) = TokenAt cluster
@@ -128,9 +145,8 @@ release_cluster (TokenAt cluster) = TokenAt cluster
 --   * every token is indexed by the same file owner;
 --   * cluster tokens are linear, so claiming/linking consumes them.
 --
--- Within this API that rules out accidental local cycles and cross-links.
--- Reconstructing the initial token inventory from an existing disk still
--- requires a mount-time global validation pass.
+-- Linear callers cannot reuse an input token. No local signature proves
+-- that a mount issued unique tokens or checked the whole disk for cross-links.
 
 data NonEmptyChain :
   (volume : Volume) →
@@ -143,8 +159,8 @@ data NonEmptyChain :
 
     LinkedCluster :
       (1 cluster : ClusterToken volume (OwnedBy owner)) →
-      (1 tail : NonEmptyChain volume owner count) →
-      NonEmptyChain volume owner (next_cluster_count count)
+      (1 tail : NonEmptyChain volume owner chain_length) →
+      NonEmptyChain volume owner (next_cluster_count chain_length)
 
 data ClusterChain :
   (volume : Volume) →
@@ -155,22 +171,22 @@ data ClusterChain :
       ClusterChain volume owner (Clusters 0)
 
     HasClusters :
-      (1 chain : NonEmptyChain volume owner count) →
-      ClusterChain volume owner count
+      (1 chain : NonEmptyChain volume owner chain_length) →
+      ClusterChain volume owner chain_length
 
 append_to_nonempty :
-  (1 chain : NonEmptyChain volume owner count) →
+  (1 chain : NonEmptyChain volume owner chain_length) →
   (1 next : ClusterToken volume (OwnedBy owner)) →
-  NonEmptyChain volume owner (next_cluster_count count)
+  NonEmptyChain volume owner (next_cluster_count chain_length)
 append_to_nonempty (LastCluster cluster) next =
   LinkedCluster cluster (LastCluster next)
 append_to_nonempty (LinkedCluster cluster tail) next =
   LinkedCluster cluster (append_to_nonempty tail next)
 
 append_to_chain :
-  (1 chain : ClusterChain volume owner count) →
+  (1 chain : ClusterChain volume owner chain_length) →
   (1 next : ClusterToken volume (OwnedBy owner)) →
-  ClusterChain volume owner (next_cluster_count count)
+  ClusterChain volume owner (next_cluster_count chain_length)
 append_to_chain NoClusters next =
   HasClusters (LastCluster next)
 append_to_chain (HasClusters chain) next =
@@ -181,6 +197,7 @@ append_to_chain (HasClusters chain) next =
 -- Stable file state
 -- --------------------------------------------------------------------------
 
+export
 data AppendFile :
   (volume : Volume) →
   (owner : FileIdentity volume) →
@@ -202,368 +219,176 @@ data AppendFile :
 -- length, durable extent, and written extent unchanged.
 
 capacity_grows :
-  {volume : Volume} →
-  {clusters : ClusterCount} →
-  AtMost
-    (capacity_for volume clusters)
-    (capacity_for volume (next_cluster_count clusters))
-capacity_grows = CheckedAtMost
+  (volume : Volume) → (clusters : ClusterCount) →
+  AtMost (capacity_for volume clusters)
+         (capacity_for volume (next_cluster_count clusters))
+capacity_grows (FatVolume _ (Bytes size) _ _) (Clusters amount) =
+  rewrite plusCommutative size (amount × size) in lteAddRight (amount × size)
 
+export
+empty_file : (volume : Volume) → (owner : FileIdentity volume) →
+             AppendFile volume owner (Clusters 0) (Bytes 0) (Bytes 0) (Bytes 0)
+empty_file _ _ = FileState NoClusters LTEZero LTEZero LTEZero
+
+export
 reserve_one_cluster :
-  {volume : Volume} →
-  {owner : FileIdentity volume} →
-  {clusters : ClusterCount} →
-  {committed : ByteCount} →
-  {durable : ByteCount} →
-  {written : ByteCount} →
   (1 free : ClusterToken volume FreeCluster) →
-  (1 file :
-      AppendFile volume owner clusters committed durable written) →
-  AppendFile
-    volume
-    owner
-    (next_cluster_count clusters)
-    committed
-    durable
-    written
-reserve_one_cluster free
-  (FileState chain committed_is_durable durable_is_written written_fits_capacity) =
-    let owned = claim_cluster owner free
-        longer_chain = append_to_chain chain owned
-        larger_capacity =
-          transitive_at_most written_fits_capacity capacity_grows
-    in FileState
-         longer_chain
-         committed_is_durable
-         durable_is_written
-         larger_capacity
+  (1 file : AppendFile volume owner clusters committed durable written) →
+  AppendFile volume owner (next_cluster_count clusters) committed durable written
+reserve_one_cluster free (FileState chain published flushed fits) =
+  FileState (append_to_chain chain (claim_cluster owner free))
+            published flushed (transitive fits (capacity_grows volume clusters))
 
+-- Prepare, write, sync data, then publish the new length. The constructors
+-- are private so a client must use each transition in order.
 
--- --------------------------------------------------------------------------
--- Append transaction
--- --------------------------------------------------------------------------
---
--- prepare -> write -> make durable -> commit
---
--- Only commit advances logical EOF.  The earlier states may be abandoned while
--- retaining larger written/durable extents beyond committed EOF.
-
+export
 data PreparedAppend :
-  (volume : Volume) →
-  (owner : FileIdentity volume) →
-  (clusters : ClusterCount) →
-  (committed : ByteCount) →
-  (durable : ByteCount) →
-  (written_before : ByteCount) →
-  (target : ByteCount) →
-  Type where
+  (volume : Volume) → (owner : FileIdentity volume) → (clusters : ClusterCount) →
+  (committed, durable, written, target : ByteCount) → Type where
     Prepared :
-      (1 file :
-          AppendFile
-            volume
-            owner
-            clusters
-            committed
-            durable
-            written_before) →
+      (1 file : AppendFile volume owner clusters committed durable written) →
       (0 extends_committed : AtMost committed target) →
-      (0 target_fits_capacity :
-          AtMost target (capacity_for volume clusters)) →
-      PreparedAppend
-        volume
-        owner
-        clusters
-        committed
-        durable
-        written_before
-        target
+      (0 fits : AtMost target (capacity_for volume clusters)) →
+      PreparedAppend volume owner clusters committed durable written target
 
+-- Check a runtime request before consuming the file. The resulting proof
+-- is specific to the requested end and the available byte capacity.
+export
+append_fits :
+  (volume : Volume) → (clusters : ClusterCount) → (committed, amount : ByteCount) →
+  Dec (AtMost (add_bytes committed amount) (capacity_for volume clusters))
+append_fits volume clusters committed amount =
+  isLTE (byte_count (add_bytes committed amount)) (byte_count (capacity_for volume clusters))
+
+export
 prepare_append :
   (amount : ByteCount) →
-  (0 target_fits_capacity :
-      AtMost
-        (add_bytes committed amount)
-        (capacity_for volume clusters)) →
-  (1 file :
-      AppendFile
-        volume
-        owner
-        clusters
-        committed
-        durable
-        written_before) →
-  PreparedAppend
-    volume
-    owner
-    clusters
-    committed
-    durable
-    written_before
-    (add_bytes committed amount)
-prepare_append amount target_fits_capacity file =
-  Prepared
-    file
-    (append_extends committed amount)
-    target_fits_capacity
+  (0 fits : AtMost (add_bytes committed amount) (capacity_for volume clusters)) →
+  (1 file : AppendFile volume owner clusters committed durable written) →
+  PreparedAppend volume owner clusters committed durable written
+                 (add_bytes committed amount)
+prepare_append amount fits file =
+  Prepared file (append_extends committed amount) fits
 
+-- A shorter retry can overwrite a previous uncommitted, durable tail.
+-- Until the new sync we can vouch only for the committed prefix. The
+-- written high-water mark still covers both the retry and any older tail.
 
+public export
+written_through : ByteCount → ByteCount → ByteCount
+written_through old target = Bytes (maximum (byte_count old) (byte_count target))
+
+maximum_fits : LTE left limit → LTE right limit → LTE (maximum left right) limit
+maximum_fits LTEZero right = right
+maximum_fits (LTESucc left) LTEZero = LTESucc left
+maximum_fits (LTESucc left) (LTESucc right) = LTESucc (maximum_fits left right)
+
+export
 data WrittenAppend :
-  (volume : Volume) →
-  (owner : FileIdentity volume) →
-  (clusters : ClusterCount) →
-  (committed : ByteCount) →
-  (durable_before : ByteCount) →
-  (written_before : ByteCount) →
-  (target : ByteCount) →
-  (written_after : ByteCount) →
-  Type where
+  (volume : Volume) → (owner : FileIdentity volume) → (clusters : ClusterCount) →
+  (committed, written, target : ByteCount) → Type where
     Written :
-      (1 file :
-          AppendFile
-            volume
-            owner
-            clusters
-            committed
-            durable_before
-            written_after) →
-      (0 old_written_preserved :
-          AtMost written_before written_after) →
-      (0 target_was_written :
-          AtMost target written_after) →
-      WrittenAppend
-        volume
-        owner
-        clusters
-        committed
-        durable_before
-        written_before
-        target
-        written_after
+      (1 file : AppendFile volume owner clusters committed committed written) →
+      (0 extends_committed : AtMost committed target) →
+      (0 completed : AtMost target written) →
+      WrittenAppend volume owner clusters committed written target
 
+export
 record_write_completed :
-  (written_after : ByteCount) →
-  (0 old_written_preserved :
-      AtMost written_before written_after) →
-  (0 target_was_written :
-      AtMost target written_after) →
-  (0 written_fits_capacity :
-      AtMost written_after (capacity_for volume clusters)) →
-  (1 prepared :
-      PreparedAppend
-        volume
-        owner
-        clusters
-        committed
-        durable_before
-        written_before
-        target) →
-  WrittenAppend
-    volume
-    owner
-    clusters
-    committed
-    durable_before
-    written_before
-    target
-    written_after
-record_write_completed
-  written_after
-  old_written_preserved
-  target_was_written
-  written_fits_capacity
-  (Prepared
-    (FileState chain committed_is_durable durable_is_written _)
-    _
-    _) =
-      Written
-        (FileState
-          chain
-          committed_is_durable
-          (transitive_at_most durable_is_written old_written_preserved)
-          written_fits_capacity)
-        old_written_preserved
-        target_was_written
+  (1 prepared : PreparedAppend volume owner clusters committed durable written target) →
+  WrittenAppend volume owner clusters committed (written_through written target) target
+record_write_completed (Prepared (FileState chain _ _ fits) grows target_fits) =
+  Written
+    (FileState chain reflexive
+       (transitive grows (maximumRightUpperBound (byte_count written) (byte_count target)))
+       (maximum_fits fits target_fits))
+    grows (maximumRightUpperBound (byte_count written) (byte_count target))
 
-
+export
 data DurableAppend :
-  (volume : Volume) →
-  (owner : FileIdentity volume) →
-  (clusters : ClusterCount) →
-  (committed : ByteCount) →
-  (durable_before : ByteCount) →
-  (written_before : ByteCount) →
-  (target : ByteCount) →
-  (written_after : ByteCount) →
-  (durable_after : ByteCount) →
-  Type where
+  (volume : Volume) → (owner : FileIdentity volume) → (clusters : ClusterCount) →
+  (committed, written, target : ByteCount) → Type where
     Durable :
-      (1 file :
-          AppendFile
-            volume
-            owner
-            clusters
-            committed
-            durable_after
-            written_after) →
-      (0 old_durable_preserved :
-          AtMost durable_before durable_after) →
-      (0 target_is_durable :
-          AtMost target durable_after) →
-      DurableAppend
-        volume
-        owner
-        clusters
-        committed
-        durable_before
-        written_before
-        target
-        written_after
-        durable_after
+      (1 file : AppendFile volume owner clusters committed target written) →
+      DurableAppend volume owner clusters committed written target
 
--- This transition belongs immediately below the storage durability boundary.
--- A real implementation may only call it after the required data flush/sync
--- has succeeded.
-
+-- This action models a successful flush through the new target.
+export
 record_data_durable :
-  (durable_after : ByteCount) →
-  (0 old_durable_preserved :
-      AtMost durable_before durable_after) →
-  (0 target_is_durable :
-      AtMost target durable_after) →
-  (0 durable_is_written :
-      AtMost durable_after written_after) →
-  (1 written :
-      WrittenAppend
-        volume
-        owner
-        clusters
-        committed
-        durable_before
-        written_before
-        target
-        written_after) →
-  DurableAppend
-    volume
-    owner
-    clusters
-    committed
-    durable_before
-    written_before
-    target
-    written_after
-    durable_after
-record_data_durable
-  durable_after
-  old_durable_preserved
-  target_is_durable
-  durable_is_written
-  (Written
-    (FileState chain committed_is_durable _ written_fits_capacity)
-    _
-    _) =
-      Durable
-        (FileState
-          chain
-          (transitive_at_most committed_is_durable old_durable_preserved)
-          durable_is_written
-          written_fits_capacity)
-        old_durable_preserved
-        target_is_durable
+  (1 written_append : WrittenAppend volume owner clusters committed written target) →
+  DurableAppend volume owner clusters committed written target
+record_data_durable (Written (FileState chain _ _ fits) grows completed) =
+  Durable (FileState chain grows completed fits)
 
-
--- Publishing consumes a durability certificate.  There is no operation here
--- that can advance committed length directly from PreparedAppend or
--- WrittenAppend.
-
+-- Publication is a separate success event. An ambiguous publication result
+-- requires reconciliation outside this model. It cannot be treated as abort.
+export
 commit_append :
-  (1 durable :
-      DurableAppend
-        volume
-        owner
-        clusters
-        committed
-        durable_before
-        written_before
-        target
-        written_after
-        durable_after) →
-  AppendFile
-    volume
-    owner
-    clusters
-    target
-    durable_after
-    written_after
-commit_append
-  (Durable
-    (FileState chain _ durable_is_written written_fits_capacity)
-    _
-    target_is_durable) =
-      FileState
-        chain
-        target_is_durable
-        durable_is_written
-        written_fits_capacity
+  (1 synced : DurableAppend volume owner clusters committed written target) →
+  AppendFile volume owner clusters target target written
+commit_append (Durable (FileState chain _ flushed fits)) =
+  FileState chain reflexive flushed fits
 
-
--- Abandoning a prepared append leaves all extents unchanged.
-
+export
 cancel_prepared :
-  (1 prepared :
-      PreparedAppend
-        volume
-        owner
-        clusters
-        committed
-        durable
-        written
-        target) →
+  (1 prepared : PreparedAppend volume owner clusters committed durable written target) →
   AppendFile volume owner clusters committed durable written
 cancel_prepared (Prepared file _ _) = file
 
-
--- Abandoning after a write preserves the larger written extent but does not
--- advance logical EOF.
-
+export
 abort_written :
-  (1 written :
-      WrittenAppend
-        volume
-        owner
-        clusters
-        committed
-        durable
-        written_before
-        target
-        written_after) →
-  AppendFile volume owner clusters committed durable written_after
+  (1 pending : WrittenAppend volume owner clusters committed written target) →
+  AppendFile volume owner clusters committed committed written
 abort_written (Written file _ _) = file
 
-
--- Abandoning after a successful durability boundary may leave durable bytes
--- beyond logical EOF.  Recovery still keeps committed length unchanged.
-
+export
 abort_durable :
-  (1 durable :
-      DurableAppend
-        volume
-        owner
-        clusters
-        committed
-        durable_before
-        written_before
-        target
-        written_after
-        durable_after) →
-  AppendFile
-    volume
-    owner
-    clusters
-    committed
-    durable_after
-    written_after
-abort_durable (Durable file _ _) = file
+  (1 synced : DurableAppend volume owner clusters committed written target) →
+  AppendFile volume owner clusters committed target written
+abort_durable (Durable file) = file
 
+-- Concrete model exercise with two synthetic free entries. The only thing
+-- that leaves the fixture is the resulting order of raw cluster numbers.
+-- No client gets a way to manufacture free tokens.
+
+observe_chain : (1 chain : NonEmptyChain volume owner chain_length) →
+                List RawClusterNumber → List RawClusterNumber
+observe_chain (LastCluster (TokenAt (CheckedDataCluster offset _))) earlier =
+  reverse (ClusterNumber (S (S offset)) :: earlier)
+observe_chain (LinkedCluster (TokenAt (CheckedDataCluster offset _)) rest) earlier =
+  observe_chain rest (ClusterNumber (S (S offset)) :: earlier)
+
+observe_file : (1 file : AppendFile volume owner clusters committed durable written) →
+               List RawClusterNumber
+observe_file (FileState NoClusters _ _ _) = []
+observe_file (FileState (HasClusters chain) _ _ _) = observe_chain chain []
+
+%unbound_implicits off
+
+example_volume : Volume
+example_volume = FatVolume (Mount 20) (Bytes 4) (LTESucc LTEZero) (Clusters 3)
+
+example_owner : FileIdentity example_volume
+example_owner = FileToken 7
+
+-- Two 4-byte writes on a descending, noncontiguous chain. The first
+-- publication fills the first cluster. Reserving the second leaves EOF
+-- at 4. Only the second publication advances EOF to 8.
+export
+two_cluster_example : Maybe (List RawClusterNumber)
+two_cluster_example = do
+  first ← check_cluster example_volume (ClusterNumber 4)
+  second ← check_cluster example_volume (ClusterNumber 2)
+  let initial = reserve_one_cluster (TokenAt first) (empty_file example_volume example_owner)
+  let first_write = record_write_completed (prepare_append (Bytes 4) reflexive initial)
+  let published = commit_append (record_data_durable first_write)
+  let extended : AppendFile example_volume example_owner (Clusters 2) (Bytes 4) (Bytes 4) (Bytes 4)
+      extended = reserve_one_cluster (TokenAt second) published
+  let next_write = record_write_completed (prepare_append (Bytes 4) reflexive extended)
+  let completed : AppendFile example_volume example_owner (Clusters 2) (Bytes 8) (Bytes 8) (Bytes 8)
+      completed = commit_append (record_data_durable next_write)
+  pure (observe_file completed)
 
 -- --------------------------------------------------------------------------
 -- Deliberately not encoded yet
