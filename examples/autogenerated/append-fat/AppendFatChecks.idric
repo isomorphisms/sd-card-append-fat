@@ -1,0 +1,155 @@
+module AppendFatChecks
+
+import AppendFatTypes
+import Data.Nat
+import System
+
+%unbound_implicits off
+
+-- Tiny, equal geometries make every boundary visible. These are model
+-- byte counts, not a FAT format intended for mounting.
+first_volume : Volume
+first_volume = FatVolume (Mount 10) (Bytes 4) (LTESucc LTEZero) (Clusters 3)
+
+second_volume : Volume
+second_volume = FatVolume (Mount 11) (Bytes 4) (LTESucc LTEZero) (Clusters 3)
+
+log_owner : FileIdentity first_volume
+log_owner = FileToken 1
+
+-- These transitions typecheck for *any* two free tokens the mount
+-- supplies. They cannot create those tokens by checking a raw index.
+reserved : (1 free : ClusterToken first_volume FreeCluster) →
+           AppendFile first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 0)
+reserved free = reserve_one_cluster free (empty_file first_volume log_owner)
+
+two_reserved : (1 first, second : ClusterToken first_volume FreeCluster) →
+               AppendFile first_volume log_owner (Clusters 2) (Bytes 0) (Bytes 0) (Bytes 0)
+two_reserved first second = reserve_one_cluster second (reserved first)
+
+prepared : (1 free : ClusterToken first_volume FreeCluster) →
+           PreparedAppend first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 0) (Bytes 4)
+prepared free = prepare_append (Bytes 4) reflexive (reserved free)
+
+cancelled : (1 free : ClusterToken first_volume FreeCluster) →
+            AppendFile first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 0)
+cancelled free = cancel_prepared (prepared free)
+
+written : (1 free : ClusterToken first_volume FreeCluster) →
+          WrittenAppend first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 4) (Bytes 4)
+written free = record_write_completed (prepared free)
+
+committed : (1 free : ClusterToken first_volume FreeCluster) →
+            AppendFile first_volume log_owner (Clusters 1) (Bytes 4) (Bytes 4) (Bytes 4)
+committed free = commit_append (record_data_durable (written free))
+
+abandoned : (1 free : ClusterToken first_volume FreeCluster) →
+            AppendFile first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 4) (Bytes 4)
+abandoned free = abort_durable (record_data_durable (written free))
+
+-- Rewriting two bytes invalidates the old durability claim even though
+-- the four-byte written high-water mark survives.
+retry_write : (1 free : ClusterToken first_volume FreeCluster) →
+              WrittenAppend first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 4) (Bytes 2)
+retry_write free =
+  record_write_completed (prepare_append (Bytes 2) (LTESucc (LTESucc LTEZero)) (abandoned free))
+
+retry_interrupted : (1 free : ClusterToken first_volume FreeCluster) →
+                    AppendFile first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 4)
+retry_interrupted free = abort_written (retry_write free)
+
+retry_committed : (1 free : ClusterToken first_volume FreeCluster) →
+                  AppendFile first_volume log_owner (Clusters 1) (Bytes 2) (Bytes 2) (Bytes 4)
+retry_committed free = commit_append (record_data_durable (retry_write free))
+
+failing "Mismatch between"
+  wrong_mount : (1 free : ClusterToken second_volume FreeCluster) →
+                AppendFile first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 0)
+  wrong_mount free = reserved free
+
+failing "Mismatch between"
+  wrong_file : (1 free : ClusterToken first_volume FreeCluster) →
+               AppendFile first_volume (FileToken 2) (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 0)
+  wrong_file free = reserved free
+
+failing "Mismatch between: BadCluster and FreeCluster"
+  link_bad : (1 bad : ClusterToken first_volume BadCluster) →
+             AppendFile first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 0)
+  link_bad bad = reserved bad
+
+failing "Mismatch between: FatReservedCluster and FreeCluster"
+  link_reserved : (1 entry : ClusterToken first_volume FatReservedCluster) →
+                  AppendFile first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 0)
+  link_reserved entry = reserved entry
+
+failing "Mismatch between: OwnedBy log_owner and FreeCluster"
+  link_owned : (1 entry : ClusterToken first_volume (OwnedBy log_owner)) →
+               AppendFile first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 0)
+  link_owned entry = reserved entry
+
+failing "There are 2 uses of linear name"
+  duplicate : (1 free : ClusterToken first_volume FreeCluster) →
+              AppendFile first_volume log_owner (Clusters 2) (Bytes 0) (Bytes 0) (Bytes 0)
+  duplicate free = two_reserved free free
+
+failing "Mismatch between"
+  past_capacity : (1 free : ClusterToken first_volume FreeCluster) →
+                  PreparedAppend first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 0) (Bytes 0) (Bytes 5)
+  past_capacity free = prepare_append (Bytes 5) (the (AtMost (Bytes 5) (Bytes 5)) reflexive) (reserved free)
+
+failing "Mismatch between: PreparedAppend"
+  publish_prepared : (1 free : ClusterToken first_volume FreeCluster) →
+                     AppendFile first_volume log_owner (Clusters 1) (Bytes 4) (Bytes 4) (Bytes 4)
+  publish_prepared free = commit_append (prepared free)
+
+failing "Mismatch between: WrittenAppend"
+  publish_written : (1 free : ClusterToken first_volume FreeCluster) →
+                    AppendFile first_volume log_owner (Clusters 1) (Bytes 4) (Bytes 4) (Bytes 4)
+  publish_written free = commit_append (written free)
+
+failing "Name AppendFatTypes.TokenAt is private"
+  forge_free : DataCluster first_volume → ClusterToken first_volume FreeCluster
+  forge_free cluster = TokenAt cluster
+
+failing "Mismatch between"
+  stale_durability : (1 free : ClusterToken first_volume FreeCluster) →
+                     AppendFile first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 4) (Bytes 4)
+  stale_durability free = abort_written (retry_write free)
+
+failing "Mismatch between"
+  reserve_full : (1 free : ClusterToken first_volume FreeCluster) →
+                 AppendFile first_volume log_owner (Clusters 1) (Bytes 4) (Bytes 4) (Bytes 4)
+  reserve_full free = reserved free
+
+failing "Name AppendFatTypes.Durable is private"
+  skip_sync : (1 free : ClusterToken first_volume FreeCluster) →
+              DurableAppend first_volume log_owner (Clusters 1) (Bytes 0) (Bytes 4) (Bytes 4)
+  skip_sync free = Durable (abandoned free)
+
+accepts : Volume → Number → Bool
+accepts volume raw =
+  case check_cluster volume (ClusterNumber raw) of
+    Just _ ⇒ True
+    Nothing ⇒ False
+
+-- At EOF 3 in a four-byte allocation, even a two-byte append overflows.
+-- A check against just the requested amount would accept it.
+fits_at_three : Number → Bool
+fits_at_three amount =
+  case append_fits first_volume (Clusters 1) (Bytes 3) (Bytes amount) of
+    Yes _ ⇒ True
+    No _ ⇒ False
+
+main : IO ()
+main = do
+  let empty_volume = FatVolume (Mount 12) (Bytes 4) (LTESucc LTEZero) (Clusters 0)
+  if map (accepts first_volume) [0, 1, 2, 3, 4, 5, 6] ≟ [False, False, True, True, True, False, False]
+     && not (accepts empty_volume 2)
+    then putStrLn "PASS Append FAT cluster ranges"
+    else exitFailure
+  if map fits_at_three [0, 1, 2, 4, 5] ≟ [True, True, False, False, False]
+    then putStrLn "PASS Append FAT capacity at nonzero EOF"
+    else exitFailure
+  case two_cluster_example of
+    Just [ClusterNumber 4, ClusterNumber 2] ⇒ putStrLn "PASS Append FAT two-cluster append"
+    _ ⇒ exitFailure
