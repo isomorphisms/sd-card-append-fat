@@ -156,6 +156,7 @@ static void check_backing_files(const char *base)
     const char *suffixes[] = {"", ".used", ".lock", NULL};
     const char *invalid[] = {"", "\n", "1", "-0\n", "+1\n", " 1\n", "1\n2\n",
                              "1\n\n", "65\n", "18446744073709551616\n",
+                             "0000000000000000x1\n", "00000000000000001 \n",
                              hidden_suffix, NULL};
     int n = snprintf(path, sizeof(path), "%s.validation", base);
     assert(n > 0 && (size_t)n < sizeof(path));

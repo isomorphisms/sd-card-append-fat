@@ -211,17 +211,12 @@ static int read_used(const char *path, uint64_t *used_out)
 
     /* A valid prefix of a torn or malformed cursor could roll back EOF.
      * Require the complete decimal line emitted by write_used_atomic. */
-    if (buffer[count - 1U] != '\n') {
+    buffer[count] = '\0';
+    if (buffer[count - 1U] != '\n' ||
+        strspn(buffer, "0123456789") != count - 1U) {
         errno = EINVAL;
         return -1;
     }
-    for (size_t i = 0; i < count - 1U; ++i) {
-        if (buffer[i] < '0' || buffer[i] > '9') {
-            errno = EINVAL;
-            return -1;
-        }
-    }
-    buffer[count] = '\0';
     errno = 0;
     value = strtoumax(buffer, &end, 10);
     if (errno != 0 || end != buffer + count - 1U || value > UINT64_MAX) {
