@@ -16,6 +16,12 @@ cache.arena.used  decimal logical byte count plus newline
 cache.arena.lock  stable advisory-lock inode
 ```
 
+Opening an arena requires three regular, single-link files. The cursor
+must contain a complete decimal line, including the final newline.
+The reader refuses a missing newline, hidden bytes, signs, whitespace
+before the number and lengths outside the arena. A malformed cursor must
+never silently select a shorter prefix for the next write.
+
 ## Build
 
 A Linux host build requires `ICK` pointing at the qualified native compiler:

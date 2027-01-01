@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "../lib/appendfat_arena.h"
 
 #include <assert.h>
@@ -146,6 +147,54 @@ static void check_publication(const char *base, int stage, int retry, int stop)
     fflush(stdout);
 }
 
+/* Use only a new arena in the test's private temporary directory. */
+static void check_backing_files(const char *base)
+{
+    char path[4096], backing[4096], saved[4096];
+    appendfat_arena arena;
+    const char hidden_suffix[] = "1\0x\n";
+    const char *suffixes[] = {"", ".used", ".lock", NULL};
+    const char *invalid[] = {"", "\n", "1", "-0\n", "+1\n", " 1\n", "1\n2\n",
+                             "1\n\n", "65\n", "18446744073709551616\n",
+                             "0000000000000000x1\n", "00000000000000001 \n",
+                             hidden_suffix, NULL};
+    int n = snprintf(path, sizeof(path), "%s.validation", base);
+    assert(n > 0 && (size_t)n < sizeof(path));
+    n = snprintf(saved, sizeof(saved), "%s.saved", path);
+    assert(n > 0 && (size_t)n < sizeof(saved));
+    assert(appendfat_arena_create(path, 64) == 0);
+    for (size_t i = 0; suffixes[i] != NULL; ++i) {
+        n = snprintf(backing, sizeof(backing), "%s%s", path, suffixes[i]);
+        assert(n > 0 && (size_t)n < sizeof(backing));
+        assert(link(backing, saved) == 0);
+        assert(appendfat_arena_open(&arena, path, 1) == -1);
+        assert(unlink(backing) == 0);
+        assert(symlink(saved, backing) == 0);
+        assert(appendfat_arena_open(&arena, path, 0) == -1);
+        assert(unlink(backing) == 0);
+        assert(mkfifo(backing, 0600) == 0);
+        alarm(5);
+        assert(appendfat_arena_open(&arena, path, 0) == -1);
+        alarm(0);
+        assert(unlink(backing) == 0);
+        assert(rename(saved, backing) == 0);
+        assert(appendfat_arena_open(&arena, path, 0) == 0);
+        appendfat_arena_close(&arena);
+    }
+    n = snprintf(backing, sizeof(backing), "%s.used", path);
+    assert(n > 0 && (size_t)n < sizeof(backing));
+    for (size_t i = 0; invalid[i] != NULL; ++i) {
+        const char *content = invalid[i];
+        size_t length = content == hidden_suffix ? sizeof(hidden_suffix) - 1U
+                                                 : strlen(content);
+        int fd = open(backing, O_WRONLY | O_TRUNC);
+        assert(fd >= 0 && write(fd, content, length) == (ssize_t)length);
+        assert(close(fd) == 0);
+        assert(appendfat_arena_open(&arena, path, 1) == -1);
+    }
+    puts("arena backing and cursor validation: PASS");
+}
+
 int main(int argc, char **argv)
 {
     appendfat_arena arena;
@@ -155,6 +204,7 @@ int main(int argc, char **argv)
     uint64_t capacity;
 
     assert(argc == 2);
+    check_backing_files(argv[1]);
     assert(appendfat_arena_create(argv[1], 4096) == 0);
 
     assert(appendfat_arena_open(&arena, argv[1], 1) == 0);

@@ -163,21 +163,45 @@ static int sync_parent(const char *path)
     return result;
 }
 
+/* The data, lock and cursor files must each have their own regular inode.
+ * Do not block on a FIFO while trying to identify a candidate arena. */
+static int open_backing_file(const char *path, int access_mode, struct stat *status)
+{
+    int fd = open(path, access_mode | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    int saved_errno;
+
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, status) == 0) {
+        if (S_ISREG(status->st_mode) && status->st_nlink == 1)
+            return fd;
+        errno = EINVAL;
+    }
+    saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return -1;
+}
+
 static int read_used(const char *path, uint64_t *used_out)
 {
     char buffer[POINTER_BYTES];
+    struct stat status;
     char *end = NULL;
     uintmax_t value;
-    ssize_t count;
+    size_t count;
     int fd;
 
-    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    fd = open_backing_file(path, O_RDONLY, &status);
     if (fd < 0)
         return -1;
-    do {
-        count = read(fd, buffer, sizeof(buffer) - 1U);
-    } while (count < 0 && errno == EINTR);
-    if (count < 0) {
+    if (status.st_size < 2 || status.st_size >= (off_t)sizeof(buffer)) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    count = (size_t)status.st_size;
+    if (read_exact_at(fd, (unsigned char *)buffer, count, 0) != 0) {
         int saved_errno = errno;
         close(fd);
         errno = saved_errno;
@@ -185,20 +209,17 @@ static int read_used(const char *path, uint64_t *used_out)
     }
     close(fd);
 
-    if (count <= 0 || (size_t)count >= sizeof(buffer) - 1U) {
+    /* A valid prefix of a torn or malformed cursor could roll back EOF.
+     * Require the complete decimal line emitted by write_used_atomic. */
+    buffer[count] = '\0';
+    if (buffer[count - 1U] != '\n' ||
+        strspn(buffer, "0123456789") != count - 1U) {
         errno = EINVAL;
         return -1;
     }
-    buffer[count] = '\0';
     errno = 0;
     value = strtoumax(buffer, &end, 10);
-    if (errno != 0 || end == buffer || value > UINT64_MAX) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (*end == '\n')
-        ++end;
-    if (*end != '\0') {
+    if (errno != 0 || end != buffer + count - 1U || value > UINT64_MAX) {
         errno = EINVAL;
         return -1;
     }
@@ -246,8 +267,13 @@ static int write_used_atomic(const char *used_path, uint64_t used,
         fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (fd >= 0)
             break;
-        if (errno != EEXIST)
-            goto done;
+        if (errno != EEXIST) {
+            /* No file was created by this attempt. */
+            int saved_errno = errno;
+            free(temporary);
+            errno = saved_errno;
+            return -1;
+        }
         free(temporary);
         temporary = NULL;
     }
@@ -449,8 +475,7 @@ int appendfat_arena_open(appendfat_arena *arena, const char *path, int exclusive
         arena->lock_path == NULL)
         goto fail;
 
-    arena->lock_fd = open(arena->lock_path,
-                          O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    arena->lock_fd = open_backing_file(arena->lock_path, O_RDWR, &status);
     if (arena->lock_fd < 0)
         goto fail;
     operation = exclusive ? LOCK_EX : LOCK_SH;
@@ -460,16 +485,13 @@ int appendfat_arena_open(appendfat_arena *arena, const char *path, int exclusive
         goto fail;
     }
 
-    arena->arena_fd = open(path,
-                           (exclusive ? O_RDWR : O_RDONLY) |
-                           O_CLOEXEC | O_NOFOLLOW);
+    arena->arena_fd = open_backing_file(path, exclusive ? O_RDWR : O_RDONLY,
+                                        &status);
     if (arena->arena_fd < 0)
         goto fail;
     if (read_used(arena->used_path, &used) != 0)
         goto fail;
-    if (fstat(arena->arena_fd, &status) != 0)
-        goto fail;
-    if (!S_ISREG(status.st_mode) || status.st_size < 0 ||
+    if (status.st_size <= 0 ||
         used > (uint64_t)status.st_size) {
         errno = EINVAL;
         goto fail;
@@ -539,6 +561,68 @@ int appendfat_arena_commit(appendfat_arena *arena)
         return -1;
     arena->committed = arena->cursor;
     return 0;
+}
+
+int appendfat_arena_reconcile_commit(appendfat_arena *arena, uint64_t offset,
+                                     const void *bytes, size_t length)
+{
+    unsigned char block[4096];
+    const unsigned char *expected = bytes;
+    struct stat original;
+    struct stat reopened;
+    uint64_t visible;
+    int fd;
+    int saved_errno;
+
+    if (arena == NULL || !arena->publication_pending || bytes == NULL ||
+        length == 0 || arena->committed != offset || arena->cursor < offset ||
+        arena->cursor - offset != length) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    /* Reopening the arena through the public API would drop or contend
+     * with our own lock. Reopen both files while we still own that lock. */
+    if (read_used(arena->used_path, &visible) != 0)
+        return -1;
+    if (visible != arena->cursor) {
+        errno = EIO;
+        return -1;
+    }
+    fd = open_backing_file(arena->arena_path, O_RDONLY, &reopened);
+    if (fd < 0)
+        return -1;
+    if (fstat(arena->arena_fd, &original) != 0)
+        goto fail;
+    if (original.st_dev != reopened.st_dev || original.st_ino != reopened.st_ino ||
+        (uint64_t)reopened.st_size != arena->capacity) {
+        errno = EIO;
+        goto fail;
+    }
+    while (length != 0) {
+        size_t count = length < sizeof(block) ? length : sizeof(block);
+        if (read_exact_at(fd, block, count, offset) != 0)
+            goto fail;
+        if (memcmp(block, expected, count) != 0) {
+            errno = EIO;
+            goto fail;
+        }
+        length -= count;
+        offset += count;
+        expected += count;
+    }
+    if (close(fd) != 0)
+        return -1;
+
+    /* A matching cached read is insufficient. Repeat the data, pointer
+     * and directory barriers exactly once, without writing a second tail. */
+    return appendfat_arena_commit(arena);
+
+fail:
+    saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return -1;
 }
 
 void appendfat_arena_discard_uncommitted(appendfat_arena *arena)

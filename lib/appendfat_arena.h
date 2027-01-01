@@ -29,6 +29,11 @@ int appendfat_arena_append(appendfat_arena *arena, const void *bytes, size_t len
  * does nothing. The last confirmed length is not a view of the new sidecar.
  * Retry commit to publish the same cursor or close and reopen to observe it. */
 int appendfat_arena_commit(appendfat_arena *arena);
+/* For a failed publication of one exclusive append, reopen the visible
+ * files without dropping the lock. Only re-publish a matching end and tail.
+ * Failure leaves the publication pending. Do not append the bytes again. */
+int appendfat_arena_reconcile_commit(appendfat_arena *arena, uint64_t offset,
+                                     const void *bytes, size_t length);
 void appendfat_arena_discard_uncommitted(appendfat_arena *arena);
 
 int appendfat_arena_read(const appendfat_arena *arena, uint64_t offset,
