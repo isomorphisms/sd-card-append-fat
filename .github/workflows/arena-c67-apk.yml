@@ -3,7 +3,7 @@ name: userspace arena Android qualification
 on:
   push:
     branches:
-      - sun/reusable-userspace-arena
+      - sd-card-append-fat
     paths:
       - 'android/Makefile'
       - '.github/actions/ick-host/action.yml'

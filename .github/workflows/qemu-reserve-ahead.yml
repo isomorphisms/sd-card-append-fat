@@ -3,7 +3,7 @@ name: QEMU appendfat automatic reserve-ahead
 on:
   push:
     branches:
-      - main
+      - sd-card-append-fat
     paths:
       - '.github/actions/ick-host/action.yml'
       - 'ci/Makefile'

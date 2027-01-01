@@ -3,7 +3,7 @@ name: Workflow routing contract
 on:
   push:
     branches:
-      - main
+      - sd-card-append-fat
     paths:
       - '.github/workflows/**'
       - 'tests/workflow-routing.sh'
@@ -30,4 +30,6 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Check workflow trigger contract
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: sh tests/workflow-routing.sh

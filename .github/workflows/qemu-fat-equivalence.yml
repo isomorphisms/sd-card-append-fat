@@ -3,7 +3,7 @@ name: QEMU FAT image equivalence
 on:
   push:
     branches:
-      - main
+      - sd-card-append-fat
     paths:
       - 'fs/appendfat/**'
       - 'scripts/install-appendfat-into-linux.sh'
@@ -24,7 +24,8 @@ concurrency:
 
 jobs:
   equivalence:
-    runs-on: ubuntu-latest
+    # Match the boot-tested QEMU environment used by the FAT matrix.
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out appendfat repository
         uses: actions/checkout@v4

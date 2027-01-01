@@ -3,7 +3,7 @@ name: appendfat_mv safety tests
 on:
   push:
     branches:
-      - main
+      - sd-card-append-fat
     paths:
       - 'android/Makefile'
       - '.github/actions/ick-host/action.yml'
