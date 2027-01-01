@@ -1,8 +1,8 @@
 # AppendFAT on a Mac's internal SSD — FSKit
 
-**Experimental, not yet mounted or accepted.** This is a real FSKit app
-extension, not the Linux appendfat driver, not an SD-card path, and not
-a claim to change APFS's physical allocation policy.
+**Experimental. Signed mount acceptance is outstanding.** This FSKit
+extension exposes a logical log above an existing APFS file. It leaves
+physical allocation to APFS and runs independently of the Linux driver.
 
 ## Platform
 
@@ -24,7 +24,7 @@ FSKit app extension (Swift API shell)
       ↓
 AppendFATBridge.c
       ↓
-lib/appendfat_arena.{c,h}              (parent PR #26)
+lib/appendfat_arena.{c,h}              (shared userspace arena)
       ↓
 ~/AppendFAT-source/append.arena         (physical APFS file)
 ~/AppendFAT-source/append.arena.used
@@ -38,17 +38,41 @@ new committed end. Stale-offset writes, arbitrary overwrite, truncate,
 unlink, create, rename, and symlinks are refused. Metadata reports the
 logical committed size, not the arena's trailing zero capacity.
 
-This is not yet general-purpose POSIX storage. APFS copy-on-write can allocate
-new blocks on rewrite. FSKit caching, O_APPEND propagation, Finder behavior,
-real Mac extension activation and crash recovery are still acceptance gates.
+APFS copy-on-write can allocate new blocks on rewrite. FSKit caching,
+O_APPEND propagation, Finder behavior, extension activation and crash
+recovery are still acceptance gates.
+
+## Which writes can be retried
+
+For a log containing A, append B at offset 1. The bridge keeps the arena
+lock until it has classified the result. The Swift session serializes
+each call together with the decision to allow or block subsequent I/O.
+
+| Observation | Result | Next operation |
+| --- | --- | --- |
+| Data or temporary cursor sync fails before rename | A remains visible | Retry at offset 1 |
+| Directory sync fails after rename and a fresh read finds AB at the expected end | Repeat all three syncs once, without appending B again | Report success only if republication succeeds |
+| Length, file identity or tail differs, or the retry fails | Return EIO with an indeterminate outcome | Stop session I/O and preserve evidence |
+
+A new session does not remember an uncertainty from the old one. Before
+any manual retry, compare the original offset, length and bytes after
+reopening and again after remounting. If they disagree, leave the source
+untouched. A cached read alone cannot establish persistence.
+
+The session requires an accessible security-scoped URL, stable owner-controlled
+source directory, data file and lock, and a regular single-link cursor file.
+It rechecks those identities before I/O and accepts replacement of the cursor
+by atomic rename. These path checks cannot exclude concurrent path substitution
+between validation and open. Keep other processes out of the scratch source.
 
 ## Local scratch experiment (only with the Mac owner's participation)
 
 1. Record `sw_vers -productVersion`, `uname -m`, and `xcodebuild -version`.
    The path-backed extension requires macOS 26+ and a suitable Xcode SDK.
 2. On a new disposable source directory, use an **ICK-qualified** build of
-   the parent branch's `appendfat_arena` CLI to create the physical arena:
-   `mkdir "$HOME/AppendFAT-source"`
+   the shared `appendfat_arena` CLI to create the physical arena.
+   Stop if either directory already exists or any step fails.
+   `mkdir -m 700 "$HOME/AppendFAT-source"`
    `appendfat_arena create "$HOME/AppendFAT-source/append.arena" 1048576`.
    All three backing paths must be absent beforehand; the CLI refuses to
    overwrite existing files. The macOS ICK build is not yet qualified.
@@ -59,7 +83,7 @@ real Mac extension activation and crash recovery are still acceptance gates.
    `com.apple.developer.fskit.fsmodule` entitlement.
 4. Enable AppendFATFSKitExtension at System Settings → General →
    Login Items & Extensions → File System Extensions.
-5. Create an otherwise empty `~/AppendFAT-mounted` directory and run:
+5. Create a new, empty `~/AppendFAT-mounted` directory and run
    `/sbin/mount -F -t appendfat "$HOME/AppendFAT-source" "$HOME/AppendFAT-mounted"`.
    The `-F` switch is required for this FSKit mount route.
 6. Inspect `ls -l "$HOME/AppendFAT-mounted"`. In the disposable mount
@@ -72,22 +96,28 @@ real Mac extension activation and crash recovery are still acceptance gates.
 Do not expose the owner's home directory as the FSKit source. Do not
 attempt destructive power-cut tests on a production SSD.
 
-## SDK-only CI diagnostic
+## Tests
+
+The Linux ICK job runs `tests/fskit-bridge.sh` against the storage code.
+It injects faults at each sync, including a second fault after rename,
+checks an incorrect cursor and a mismatch beyond byte 4096, and races
+two processes presenting the same EOF. The library test also runs the
+reopen checks after a writer exits at each sync.
+
+On macOS, `tests/fskit-session.swift` runs the session with injected bridge
+results and 16 competing callers. The SDK probe compiles the host and
+extension for arm64 and x86_64 with the storage entry points disabled.
 
 ```sh
 xcodebuild -project macos/fskit/AppendFATFSKit.xcodeproj \
   -scheme AppendFATFSKit -destination 'generic/platform=macOS' \
-  CODE_SIGNING_ALLOWED=NO \
+  ONLY_ACTIVE_ARCH=NO ARCHS="arm64 x86_64" CODE_SIGNING_ALLOWED=NO \
   OTHER_CFLAGS=-DAPPENDFAT_FSKIT_SDK_PROBE=1 build
 ```
 
-This is **not** a signed install or mounted acceptance. An explicit `OTHER_CFLAGS=-DAPPENDFAT_FSKIT_SDK_PROBE=1` flag compiles
-an ENOTSUP-only bridge, not the storage core, strictly to verify Apple FSKit
-API compatibility. The default production path intentionally has unresolved
-arena symbols until a Darwin Mach-O core object is supplied by ICK. Linux
-core/bridge behavior is tested separately with the pinned ICK producer.
-Release/merge is blocked until ICK produces Darwin arm64 and x86_64
-objects through FP and independent ai-ci.
+The probe returns ENOTSUP from storage operations. The production path
+still needs ICK-produced Darwin Mach-O objects for both architectures,
+their link integration and independent qualification before merge.
 
 ## Required acceptance
 
@@ -103,4 +133,5 @@ objects through FP and independent ai-ci.
 
 Apple references: https://developer.apple.com/documentation/fskit/ and
 https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system
-Parent PR: https://github.com/isomorphisms/sd-card-append-fat/pull/26
+Shared arena history is recorded in [isomorphisms/sd-card-append-fat PR #26,
+“Extract reusable userspace arena and compile its division with ICK”](https://github.com/isomorphisms/sd-card-append-fat/pull/26).

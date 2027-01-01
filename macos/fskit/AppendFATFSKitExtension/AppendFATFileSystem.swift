@@ -14,22 +14,13 @@ final class AppendFATFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations 
     func probeResource(resource: FSResource,
                        replyHandler: @escaping (FSProbeResult?, (any Error)?) -> Void) {
         guard let path = resource as? FSPathURLResource,
-              path.url.isFileURL, path.url.path.hasPrefix("/") else {
+              path.url.isFileURL, path.url.startAccessingSecurityScopedResource() else {
             return replyHandler(.notRecognized, nil)
         }
-        // Don't claim every arbitrary APFS directory as an AppendFAT volume.
-        // A probed directory must already contain our committed arena.
-        let didStartScope = path.url.startAccessingSecurityScopedResource()
-        defer {
-            if didStartScope { path.url.stopAccessingSecurityScopedResource() }
-        }
-        let arena = path.url.appendingPathComponent("append.arena", isDirectory: false)
-        var used: UInt64 = 0
-        var capacity: UInt64 = 0
-        let code = arena.path.withCString {
-            appendfat_fskit_status($0, &used, &capacity)
-        }
-        guard code == 0, capacity > 0, used <= capacity else {
+        let session = AppendFATSession(directory: path.url)
+        let recognized = session?.status().code == 0
+        path.url.stopAccessingSecurityScopedResource()
+        guard recognized else {
             return replyHandler(.notRecognized, nil)
         }
         replyHandler(.usable(name: "AppendFAT",
@@ -46,42 +37,57 @@ final class AppendFATFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations 
             return replyHandler(nil, POSIXError(.ENOTSUP))
         }
 
+        do {
+            let loaded = try load(path.url)
+            replyHandler(loaded, nil)
+        } catch {
+            replyHandler(nil, error)
+        }
+    }
+
+    // Return to FSKit only after releasing the state lock. A completion may
+    // immediately initiate another operation, including an unload.
+    private func load(_ directory: URL) throws -> AppendFATVolume {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard volume == nil else { return replyHandler(nil, POSIXError(.EBUSY)) }
+        guard volume == nil else { throw POSIXError(.EBUSY) }
 
         // Scope is held until unload; FSKit's sandbox cannot inspect an
         // arbitrary path unless the security-scoped resource grants access.
-        let didStartScope = path.url.startAccessingSecurityScopedResource()
-        let arenaURL = path.url.appendingPathComponent("append.arena", isDirectory: false)
-        var committed: UInt64 = 0
-        var capacity: UInt64 = 0
-        let result = arenaURL.path.withCString {
-            appendfat_fskit_status($0, &committed, &capacity)
+        guard directory.startAccessingSecurityScopedResource() else {
+            throw POSIXError(.EACCES)
         }
-        guard result == 0 else {
-            if didStartScope { path.url.stopAccessingSecurityScopedResource() }
-            return replyHandler(nil, Self.posix(result))
+        guard let session = AppendFATSession(directory: directory) else {
+            directory.stopAccessingSecurityScopedResource()
+            throw POSIXError(.EINVAL)
         }
-        guard capacity > 0, committed <= capacity else {
-            if didStartScope { path.url.stopAccessingSecurityScopedResource() }
-            return replyHandler(nil, POSIXError(.EINVAL))
+        let code = session.status().code
+        guard code == 0 else {
+            directory.stopAccessingSecurityScopedResource()
+            throw Self.posix(code)
         }
-        let loaded = AppendFATVolume(arenaPath: arenaURL.path)
+        let loaded = AppendFATVolume(session: session)
         volume = loaded
-        scopedURL = didStartScope ? path.url : nil
+        scopedURL = directory
         containerStatus = .ready
-        replyHandler(loaded, nil)
+        return loaded
     }
 
     func unloadResource(resource: FSResource, options: FSTaskOptions,
                         replyHandler: @escaping ((any Error)?) -> Void) {
         stateLock.lock()
-        let previousScope = scopedURL
+        guard let path = resource as? FSPathURLResource,
+              let previousScope = scopedURL, path.url.path == previousScope.path,
+              let loaded = volume else {
+            stateLock.unlock()
+            return replyHandler(POSIXError(.EINVAL))
+        }
+        // Drain in-flight I/O and reject stale callbacks before losing scope.
+        loaded.invalidate()
         scopedURL = nil
         volume = nil
+        previousScope.stopAccessingSecurityScopedResource()
         stateLock.unlock()
-        previousScope?.stopAccessingSecurityScopedResource()
         replyHandler(nil)
     }
 

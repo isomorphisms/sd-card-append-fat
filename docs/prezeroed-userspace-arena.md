@@ -16,6 +16,12 @@ cache.arena.used  decimal logical byte count plus newline
 cache.arena.lock  stable advisory-lock inode
 ```
 
+Opening an arena requires three regular, single-link files. The cursor
+must contain a complete decimal line, including the final newline.
+The reader refuses a missing newline, hidden bytes, signs, whitespace
+before the number and lengths outside the arena. A malformed cursor must
+never silently select a shorter prefix for the next write.
+
 ## Build
 
 A Linux host build requires `ICK` pointing at the qualified native compiler:
@@ -78,6 +84,14 @@ The append path:
 
 The logical pointer is not advanced until all input has been read and the arena
 data has been synced.
+
+A failed directory sync after rename leaves the new end visible with
+durability unconfirmed. On that open handle the library blocks reads and
+appends with EIO, keeps the pending cursor through discard and requires a
+commit retry to repeat all three syncs. A failure before rename during that
+retry leaves the same restriction in place. Closing and reopening reads
+whatever is visible without claiming a sync succeeded. A failure before
+the first rename still permits discard to the last confirmed end.
 
 For a regular source file whose size exceeds the remaining capacity, the command
 rejects it before writing data.

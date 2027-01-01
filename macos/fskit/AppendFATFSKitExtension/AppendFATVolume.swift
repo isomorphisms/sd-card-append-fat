@@ -13,16 +13,31 @@ final class AppendFATItem: FSItem {
     }
 }
 
+extension AppendFATSession {
+    func status() -> (used: UInt64, capacity: UInt64, code: Int32) {
+        var used: UInt64 = 0
+        var capacity: UInt64 = 0
+        let code = access { path in
+            path.withCString { appendfat_fskit_status($0, &used, &capacity) }
+        }
+        guard code == 0 else { return (0, 0, code) }
+        guard capacity > 0, used <= capacity, capacity <= UInt64(Int64.max) else {
+            return (0, 0, EIO)
+        }
+        return (used, capacity, 0)
+    }
+}
+
 final class AppendFATVolume: FSVolume {
-    private let arenaPath: String
+    private let session: AppendFATSession
     private let root = AppendFATItem(.root)
     private let log = AppendFATItem(.log)
     private let logName = FSFileName(string: "append.log")
     private let logID = FSItem.Identifier(rawValue: 3)!
     private let createdAt: timespec
 
-    init(arenaPath: String) {
-        self.arenaPath = arenaPath
+    init(session: AppendFATSession) {
+        self.session = session
         var now = timespec()
         clock_gettime(CLOCK_REALTIME, &now)
         self.createdAt = now
@@ -31,24 +46,18 @@ final class AppendFATVolume: FSVolume {
             volumeName: FSFileName(string: "AppendFAT"))
     }
 
-    private func status() -> (UInt64, UInt64, Int32) {
-        var used: UInt64 = 0
-        var capacity: UInt64 = 0
-        let code = arenaPath.withCString {
-            appendfat_fskit_status($0, &used, &capacity)
-        }
-        return (used, capacity, code)
+    func invalidate() {
+        session.invalidate()
     }
 
     private func error(_ code: Int32) -> POSIXError {
         POSIXError(POSIXError.Code(rawValue: code) ?? .EIO)
     }
 
-    private func attributes(for item: AppendFATItem,
+    private func attributes(for item: AppendFATItem, used: UInt64, capacity: UInt64,
                             wanted: FSItem.GetAttributesRequest?) -> FSItem.Attributes {
         let attrs = FSItem.Attributes()
         let isRoot = item.kind == .root
-        let (used, capacity, _) = status()
         func wants(_ attr: FSItem.Attribute) -> Bool {
             wanted?.isAttributeWanted(attr) ?? true
         }
@@ -86,13 +95,15 @@ extension AppendFATVolume: FSVolume.Operations {
         c.supportsSymbolicLinks = false
         c.supportsPersistentObjectIDs = false
         c.supports64BitObjectIDs = true
-        c.supportsFastStatFS = true
+        c.supportsFastStatFS = false
         c.caseFormat = .sensitive
         return c
     }
 
     var volumeStatistics: FSStatFSResult {
-        let (used, capacity, _) = status()
+        // This callback cannot return an errno. Never advertise writable
+        // blocks on an uncertain or unavailable volume.
+        let (used, capacity, _) = session.status()
         let r = FSStatFSResult(fileSystemTypeName: "appendfat")
         r.blockSize = 4096
         r.ioSize = 4096
@@ -107,6 +118,8 @@ extension AppendFATVolume: FSVolume.Operations {
 
     func activate(options: FSTaskOptions,
                   replyHandler: @escaping (FSItem?, (any Error)?) -> Void) {
+        let code = session.status().code
+        guard code == 0 else { return replyHandler(nil, error(code)) }
         replyHandler(root, nil)
     }
     func deactivate(options: FSDeactivateOptions,
@@ -115,14 +128,15 @@ extension AppendFATVolume: FSVolume.Operations {
     }
     func mount(options: FSTaskOptions,
                replyHandler: @escaping (Error?) -> Void) {
-        replyHandler(nil)
+        let code = session.status().code
+        replyHandler(code == 0 ? nil : error(code))
     }
     func unmount(replyHandler: @escaping () -> Void) { replyHandler() }
 
     // Every successful append is already synchronized by the arena core.
     func synchronize(flags: FSSyncFlags,
                      replyHandler: @escaping ((any Error)?) -> Void) {
-        let (_, _, code) = status()
+        let code = session.status().code
         replyHandler(code == 0 ? nil : error(code))
     }
 
@@ -140,12 +154,13 @@ extension AppendFATVolume: FSVolume.Operations {
                      replyHandler: @escaping ((any Error)?) -> Void) { replyHandler(nil) }
     func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem,
                        replyHandler: @escaping (FSItem.Attributes?, (any Error)?) -> Void) {
-        guard let item = item as? AppendFATItem else {
+        guard let item = item as? AppendFATItem, item === root || item === log else {
             return replyHandler(nil, POSIXError(.EINVAL))
         }
-        let (_, _, code) = status()
+        let (used, capacity, code) = session.status()
         guard code == 0 else { return replyHandler(nil, error(code)) }
-        replyHandler(attributes(for: item, wanted: desiredAttributes), nil)
+        replyHandler(attributes(for: item, used: used, capacity: capacity,
+                                wanted: desiredAttributes), nil)
     }
     func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem,
                        replyHandler: @escaping (FSItem.Attributes?, (any Error)?) -> Void) {
@@ -198,13 +213,15 @@ extension AppendFATVolume: FSVolume.Operations {
             return replyHandler(FSDirectoryVerifier(0), POSIXError(.ENOTDIR))
         }
         if cookie.rawValue == 0 {
-            let (_, _, code) = status()
+            let (used, capacity, code) = session.status()
             guard code == 0 else {
                 return replyHandler(FSDirectoryVerifier(0), error(code))
             }
+            let entry = attributes.map {
+                self.attributes(for: log, used: used, capacity: capacity, wanted: $0)
+            }
             _ = packer.packEntry(name: logName, itemType: .file, itemID: logID,
-                                 nextCookie: FSDirectoryCookie(1),
-                                 attributes: attributes.map { self.attributes(for: log, wanted: $0) })
+                                 nextCookie: FSDirectoryCookie(1), attributes: entry)
         }
         replyHandler(FSDirectoryVerifier(0), nil)
     }
@@ -226,8 +243,10 @@ extension AppendFATVolume: FSVolume.ReadWriteOperations {
         buffer.withUnsafeMutableBytes { dst in
             let size = min(length, dst.count)
             var readCount: Int = 0
-            code = arenaPath.withCString {
-                appendfat_fskit_read($0, UInt64(offset), dst.baseAddress, size, &readCount)
+            code = session.access { path in
+                path.withCString {
+                    appendfat_fskit_read($0, UInt64(offset), dst.baseAddress, size, &readCount)
+                }
             }
             got = readCount
         }
@@ -239,11 +258,13 @@ extension AppendFATVolume: FSVolume.ReadWriteOperations {
         guard item === log, offset >= 0 else {
             return replyHandler(0, POSIXError(.EINVAL))
         }
-        var newCommitted: UInt64 = 0
-        let code = contents.withUnsafeBytes { src in
-            arenaPath.withCString {
-                appendfat_fskit_append($0, UInt64(offset),
-                                      src.baseAddress, src.count, &newCommitted)
+        let code = session.append(at: UInt64(offset), length: contents.count) {
+            path, newCommitted, indeterminate in
+            contents.withUnsafeBytes { src in
+                path.withCString {
+                    appendfat_fskit_append($0, UInt64(offset), src.baseAddress, src.count,
+                                          &newCommitted, &indeterminate)
+                }
             }
         }
         replyHandler(code == 0 ? contents.count : 0,

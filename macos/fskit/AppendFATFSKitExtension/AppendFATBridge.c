@@ -21,9 +21,11 @@ int appendfat_fskit_read(const char *path, uint64_t offset, void *data,
 }
 int appendfat_fskit_append(const char *path, uint64_t offset,
                            const void *data, size_t length,
-                           uint64_t *new_committed)
+                           uint64_t *new_committed, int *indeterminate)
 {
     (void)path; (void)offset; (void)data; (void)length; (void)new_committed;
+    if (indeterminate != NULL)
+        *indeterminate = 0;
     return ENOTSUP;
 }
 #else
@@ -70,10 +72,13 @@ int appendfat_fskit_read(const char *path, uint64_t offset, void *data,
 
 int appendfat_fskit_append(const char *path, uint64_t offset,
                            const void *data, size_t length,
-                           uint64_t *new_committed)
+                           uint64_t *new_committed, int *indeterminate)
 {
     appendfat_arena arena;
     int result = 0;
+    if (indeterminate == NULL)
+        return EINVAL;
+    *indeterminate = 0;
     if (path == NULL || new_committed == NULL ||
         (length > 0 && data == NULL))
         return EINVAL;
@@ -89,13 +94,20 @@ int appendfat_fskit_append(const char *path, uint64_t offset,
         goto done;
     }
     if (appendfat_arena_commit(&arena) != 0) {
-        result = errno != 0 ? errno : EIO;
-        goto done;
+        if (!arena.publication_pending) {
+            result = errno != 0 ? errno : EIO;
+            goto done;
+        }
+        if (appendfat_arena_reconcile_commit(&arena, offset, data, length) != 0) {
+            *indeterminate = 1;
+            result = EIO;
+            goto done;
+        }
     }
     *new_committed = appendfat_arena_committed(&arena);
 
 done:
-    if (result != 0)
+    if (result != 0 && !*indeterminate)
         appendfat_arena_discard_uncommitted(&arena);
     appendfat_arena_close(&arena);
     return result;

@@ -7,8 +7,14 @@ on:
       - 'lib/appendfat_arena.h'
       - 'tests/fskit-bridge.c'
       - 'tests/fskit-bridge.sh'
+      - 'tests/fskit-session.swift'
+      - '.github/actions/ick-host/action.yml'
+      - 'ci/Makefile'
+      - 'ci/build-toolchain.tsv'
       - '.github/workflows/fskit-macos.yml'
   workflow_dispatch:
+permissions:
+  contents: read
 concurrency:
   group: ${{ github.repository }}-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -16,26 +22,39 @@ jobs:
   macos-sdk-probe:
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - name: Record environment
         run: |
           sw_vers -productVersion
           uname -m
           xcodebuild -version
-      - name: Compile FSKit API and host (NO live core, NO release)
+      - name: Check session serialization, invalidation and uncertain writes
+        run: |
+          xcrun swiftc -swift-version 5 \
+            macos/fskit/AppendFATFSKitExtension/AppendFATSession.swift \
+            tests/fskit-session.swift -o "$RUNNER_TEMP/fskit-session"
+          "$RUNNER_TEMP/fskit-session"
+      - name: Compile FSKit API and host for both architectures (SDK probe only)
         run: |
           xcodebuild -project macos/fskit/AppendFATFSKit.xcodeproj \
             -scheme AppendFATFSKit -configuration Debug \
             -destination 'generic/platform=macOS' \
+            ONLY_ACTIVE_ARCH=NO ARCHS="arm64 x86_64" \
             CODE_SIGNING_ALLOWED=NO \
             OTHER_CFLAGS=-DAPPENDFAT_FSKIT_SDK_PROBE=1 build
   ick-core-bridge:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - id: ick
         uses: ./.github/actions/ick-host
-      - name: Verify append/read/EOF/overflow via pinned ICK
+      - name: Verify append, EOF, contention and interrupted publication via pinned ICK
         env:
           ICK: ${{ steps.ick.outputs.compiler }}
         run: sh tests/fskit-bridge.sh
