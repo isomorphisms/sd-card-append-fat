@@ -24,7 +24,8 @@ concurrency:
 
 jobs:
   equivalence:
-    runs-on: ubuntu-latest
+    # Match the boot-tested QEMU environment used by the FAT matrix.
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out appendfat repository
         uses: actions/checkout@v4

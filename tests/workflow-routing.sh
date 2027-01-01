@@ -43,6 +43,7 @@ qemu_workflows='
 .github/workflows/qemu-fat-equivalence.yml
 .github/workflows/qemu-keep-size.yml
 .github/workflows/qemu-reserve-ahead.yml
+.github/workflows/qemu-reserve-ahead-measurement.yml
 .github/workflows/qemu-fat-matrix.yml
 .github/workflows/qemu-module-load.yml
 .github/workflows/qemu-power-cut.yml
@@ -77,6 +78,7 @@ done
 for relative in $qemu_workflows
 do
     file="$repo/$relative"
+    require 'runs-on: ubuntu-24.04' "$file"
     require "'fs/appendfat/**'" "$file"
     require "'scripts/install-appendfat-into-linux.sh'" "$file"
     refuse "'tests/**'" "$file"
